@@ -1,4 +1,5 @@
-name: Build ImmortalWrt
+
+name: Build ImmortalWrt vmdk
 
 on:
   workflow_dispatch:
@@ -6,7 +7,7 @@ on:
 jobs:
   build:
     runs-on: ubuntu-22.04
-    timeout-minutes: 180
+    timeout-minutes: 240
     permissions:
       contents: write
     steps:
@@ -22,12 +23,8 @@ jobs:
             automake autoconf re2c libattr1-dev texinfo gperf help2man dfu-util cpio \
             libtool zlib1g-dev libzstd-dev libncursesw5-dev liblua5.1-dev \
             device-tree-compiler cmake ninja-build qemu-utils genisoimage
-          mkdir -p /opt/node20 && cd /opt/node20
-          curl -fSL --retry 3 -o node.tar.xz https://nodejs.org/dist/v20.18.0/node-v20.18.0-linux-x64.tar.xz
-          tar -xf node.tar.xz --strip-components=1
-          sudo ln -sf /opt/node20/bin/node /usr/local/bin/node
-          sudo ln -sf /opt/node20/bin/npm /usr/local/bin/npm
-          node --version
+          # tools/sed 的 build-aux/missing 硬编码调用 automake-1.18（22.04 只有 1.16），
+          # 用 no-op 顶替，让 sed 直接用 dist tarball 里的 Makefile.in 编译
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/automake-1.18 >/dev/null
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/aclocal-1.18 >/dev/null
           sudo chmod +x /usr/local/bin/automake-1.18 /usr/local/bin/aclocal-1.18
@@ -39,41 +36,51 @@ jobs:
           src-git luci https://github.com/immortalwrt/luci.git;master
           src-git routing https://github.com/openwrt/routing.git;master
           src-git telephony https://github.com/openwrt/telephony.git;master
-          # src-git video https://github.com/openwrt/video.git;master
           EOF
           ./scripts/feeds update -a
           ./scripts/feeds install -a
+          # 移除会产生 Kconfig 循环依赖或依赖警告、且本固件不需要的包
           rm -rf feeds/packages/net/fwknop feeds/packages/sound/squeezelite 2>/dev/null || true
+          rm -rf feeds/luci/applications/luci-app-fwknopd 2>/dev/null || true
+          # daed 的 PKG_MIRROR_HASH 与上游镜像不一致，按 OpenWrt 惯例跳过
           sed -i 's/^PKG_MIRROR_HASH:=.*/PKG_MIRROR_HASH:=skip/' feeds/packages/net/daed/Makefile || true
 
       - name: Configure x86-64 vmdk + wdat + wireguard + 1G rootfs
         run: |
+          # 显式选 x86-64 target（ImmortalWrt defconfig 默认 mediatek/filogic）
           echo 'CONFIG_TARGET_x86=y' >> .config
           echo 'CONFIG_TARGET_x86_64=y' >> .config
           echo 'CONFIG_TARGET_x86_64_DEVICE_generic=y' >> .config
           make defconfig
 
+          # 镜像类型：vmdk + ext4
           sed -i 's/# CONFIG_TARGET_IMAGES is not set/CONFIG_TARGET_IMAGES=y/' .config
           sed -i 's/# CONFIG_VMDK_IMAGES is not set/CONFIG_VMDK_IMAGES=y/' .config
           sed -i 's/# CONFIG_TARGET_ROOTFS_EXT4FS is not set/CONFIG_TARGET_ROOTFS_EXT4FS=y/' .config
 
+          # ★ 根分区 1GB（单位 MiB）
           grep -q '^CONFIG_TARGET_ROOTFS_PARTSIZE=' .config \
             && sed -i 's/^CONFIG_TARGET_ROOTFS_PARTSIZE=.*/CONFIG_TARGET_ROOTFS_PARTSIZE=1024/' .config \
             || echo 'CONFIG_TARGET_ROOTFS_PARTSIZE=1024' >> .config
 
+          # wdat-wdt 内核模块
           sed -i 's/# CONFIG_PACKAGE_kmod-wdat-wdt is not set/CONFIG_PACKAGE_kmod-wdat-wdt=y/' .config
 
+          # LuCI 基础 / Argon 主题 / OpenClash
           sed -i 's/# CONFIG_PACKAGE_luci is not set/CONFIG_PACKAGE_luci=y/' .config
           sed -i 's/# CONFIG_PACKAGE_luci-theme-argon is not set/CONFIG_PACKAGE_luci-theme-argon=y/' .config
           sed -i 's/# CONFIG_PACKAGE_luci-app-openclash is not set/CONFIG_PACKAGE_luci-app-openclash=y/' .config
 
+          # 中文语言包（打开 Translations 菜单开关，所有已选 LuCI 包自动 zh-cn）
           sed -i 's/^# CONFIG_LUCI_LANG_zh_Hans is not set/CONFIG_LUCI_LANG_zh_Hans=y/' .config
           grep -q '^CONFIG_LUCI_LANG_zh_Hans=y' .config || echo 'CONFIG_LUCI_LANG_zh_Hans=y' >> .config
 
+          # ★ WireGuard 内核模块 + 工具 + LuCI 协议
           sed -i 's/# CONFIG_PACKAGE_kmod-wireguard is not set/CONFIG_PACKAGE_kmod-wireguard=y/' .config
           sed -i 's/# CONFIG_PACKAGE_wireguard-tools is not set/CONFIG_PACKAGE_wireguard-tools=y/' .config
           sed -i 's/# CONFIG_PACKAGE_luci-proto-wireguard is not set/CONFIG_PACKAGE_luci-proto-wireguard=y/' .config
 
+          # daed 及其依赖
           sed -i 's/# CONFIG_PACKAGE_luci-app-daed is not set/CONFIG_PACKAGE_luci-app-daed=y/' .config
           sed -i 's/# CONFIG_PACKAGE_daed is not set/CONFIG_PACKAGE_daed=y/' .config
           sed -i 's/# CONFIG_PACKAGE_daed-geoip is not set/CONFIG_PACKAGE_daed-geoip=y/' .config
@@ -83,38 +90,45 @@ jobs:
           sed -i 's/# CONFIG_PACKAGE_kmod-veth is not set/CONFIG_PACKAGE_kmod-veth=y/' .config
           sed -i 's/# CONFIG_PACKAGE_kmod-xdp-sockets-diag is not set/CONFIG_PACKAGE_kmod-xdp-sockets-diag=y/' .config
 
+          # open-vm-tools / CA 证书
           sed -i 's/# CONFIG_PACKAGE_open-vm-tools is not set/CONFIG_PACKAGE_open-vm-tools=y/' .config
           sed -i 's/^# CONFIG_PACKAGE_ca-certificates is not set/CONFIG_PACKAGE_ca-certificates=y/' .config
 
-          make oldconfig
+          # ★ 关闭 ccache（避免 host 工具，尤其 CMake 依赖，编译失败）
+          sed -i 's/^CONFIG_CCACHE=y/# CONFIG_CCACHE is not set/' .config
 
+          make defconfig
+
+          # 校验关键符号已生效
           grep -q '^CONFIG_LUCI_LANG_zh_Hans=y' .config || { echo "ERROR: CONFIG_LUCI_LANG_zh_Hans 未生效"; exit 1; }
           grep -q '^CONFIG_PACKAGE_luci-i18n-base-zh-cn=' .config || { echo "ERROR: luci-i18n-base-zh-cn 未被选中"; exit 1; }
+          grep -q '^# CONFIG_CCACHE is not set' .config || { echo "ERROR: CONFIG_CCACHE 未成功关闭"; exit 1; }
 
+          # LAN IP 预初始化（10.0.10.253）
           sed -i 's/^# CONFIG_IMAGEOPT is not set/CONFIG_IMAGEOPT=y/' .config
           sed -i 's/^# CONFIG_PREINITOPT is not set/CONFIG_PREINITOPT=y/' .config
           sed -i 's/^# CONFIG_TARGET_DEFAULT_LAN_IP_FROM_PREINIT is not set/CONFIG_TARGET_DEFAULT_LAN_IP_FROM_PREINIT=y/' .config
           sed -i 's/^CONFIG_TARGET_PREINIT_IP=.*/CONFIG_TARGET_PREINIT_IP=10.0.10.253/' .config
 
+          # daed 需要 BTF + XDP_SOCKETS（KERNEL_XDP_SOCKETS default y if BTF）
           sed -i '/^CONFIG_KERNEL_DEBUG_INFO_REDUCED=y/d' .config
           printf '# CONFIG_KERNEL_DEBUG_INFO_REDUCED is not set\nCONFIG_KERNEL_DEBUG_INFO_BTF=y\nCONFIG_KERNEL_XDP_SOCKETS=y\nCONFIG_KERNEL_BPF_EVENTS=y\n' >> .config
-          make oldconfig
+          make defconfig
 
+          # BTF 生效后 daed / kmod-xdp-sockets-diag 符号才稳定写入
           sed -i 's/# CONFIG_PACKAGE_kmod-xdp-sockets-diag is not set/CONFIG_PACKAGE_kmod-xdp-sockets-diag=y/' .config
           for p in luci-app-daed daed daed-geoip daed-geosite; do
             sed -i "s/^# CONFIG_PACKAGE_$p is not set/CONFIG_PACKAGE_$p=y/" .config
             grep -q "^CONFIG_PACKAGE_$p=y" .config || echo "CONFIG_PACKAGE_$p=y" >> .config
           done
+          make defconfig
 
-          # ★ 关闭 ccache，避免 host 工具（CMake 依赖）编译失败
-          sed -i 's/^CONFIG_CCACHE=y/# CONFIG_CCACHE is not set/' .config
-          grep -q '^# CONFIG_CCACHE is not set' .config || { echo "ERROR: CONFIG_CCACHE 未成功关闭"; exit 1; }
-          make oldconfig
-
+          # 最终校验
           grep -q '^CONFIG_PACKAGE_luci-app-daed=y' .config || { echo "ERROR: luci-app-daed 未被选中"; exit 1; }
           grep -E '^CONFIG_PACKAGE_(kmod-wireguard|wireguard-tools|luci-proto-wireguard)=y' .config \
             || { echo "ERROR: WireGuard 包未选中"; exit 1; }
 
+          # 首启自定义网络：静态 IP、网关/DNS 10.0.10.1、关闭 DHCP
           mkdir -p files/etc/uci-defaults
           cat > files/etc/uci-defaults/99-custom-network << 'EOF'
           #!/bin/sh
@@ -138,14 +152,14 @@ jobs:
       - name: Build firmware
         run: |
           export FORCE_UNSAFE_CONFIGURE=1
-          # 清理可能残留的半套 host 工具
+          # 清理残留 host 工具，避免污染（GitHub 每次全新环境，但防御性清理无副作用）
           rm -rf build_dir tmp
 
-          # 预编 host m4，避免并行竞态
+          # 先串行预编 host m4（并行 make -j 会竞态到半成品 m4）
           make tools/m4/compile V=s
           make tools/meson/compile V=s
 
-          # 放宽 meson 的 clock skew 阈值
+          # 放宽 meson 的 clock skew 阈值（0.001s → 0.5s），避免 lz4 等因时间戳抖动失败
           python3 - << 'PYEOF2'
           import zipfile, shutil, os
           zipapp = 'staging_dir/host/bin/meson.py'
@@ -167,20 +181,22 @@ jobs:
                               for fn in files:
                                   fp = os.path.join(root, fn)
                                   z.write(fp, os.path.relpath(fp, tmpdir))
-                      print('meson zipapp patched')
+                      print('meson zipapp patched: delta>0.001 -> delta>0.5')
               shutil.rmtree(tmpdir, ignore_errors=True)
           PYEOF2
 
+          # 修正 build_dir/staging_dir 时间戳（防 meson Clock skew 失败）
           find build_dir -exec touch {} + 2>/dev/null || true
           find staging_dir -exec touch {} + 2>/dev/null || true
 
-          # 刷 m4 stamp，防止 world 阶段误判重编
+          # 刷 m4 stamp，防止 world 阶段误判重编（导致 strstr 检测翻转 → rpl_strstr 链接失败）
           for f in build_dir/host/m4-1.4.21/.prepared* build_dir/host/m4-1.4.21/.configured build_dir/host/m4-1.4.21/.built; do
             [ -e "$f" ] && touch "$f" 2>/dev/null || true
           done
           touch build_dir/host/meson-*/.built 2>/dev/null || true
           touch staging_dir/host/stamp/.tools_compile_* 2>/dev/null || true
 
+          # ★ 保留多线程编译
           make -j$(nproc) V=s
 
       - name: Collect vmdk + ESXi monolithicFlat
@@ -188,17 +204,21 @@ jobs:
           set -e
           mkdir -p /build-output
           find bin/targets -name '*.vmdk' > /tmp/vmdk.list
-          [ -s /tmp/vmdk.list ] || { echo "NO_VMDK"; exit 1; }
+          [ -s /tmp/vmdk.list ] || { echo "NO_VMDK"; ls -la bin/targets/x86/64/ 2>/dev/null || true; exit 1; }
           while IFS= read -r f; do
             base="$(basename "$f" .vmdk)"
+            echo "=== $base ==="
+            # 原样保留：单文件 sparse，供 VMware Workstation/Player 或 vmkfstools 导入
             cp -v "$f" "/build-output/${base}.vmdk"
+            # 转换一份 ESXi 可直接挂载的 monolithicFlat
             qemu-img convert -f vmdk -O vmdk \
               -o subformat=monolithicFlat,adapter_type=lsilogic \
               "$f" "/build-output/${base}-esxi.vmdk"
-            grep -q 'createType="monolithicFlat"' "/build-output/${base}-esxi.vmdk" || { echo "ERROR: monolithicFlat 失败"; exit 1; }
-            grep -q 'adapterType = "lsilogic"' "/build-output/${base}-esxi.vmdk" || { echo "ERROR: adapterType 失败"; exit 1; }
+            grep -q 'createType="monolithicFlat"' "/build-output/${base}-esxi.vmdk" || { echo "ERROR: $base 未生成 monolithicFlat"; exit 1; }
+            grep -q 'adapterType = "lsilogic"' "/build-output/${base}-esxi.vmdk" || { echo "ERROR: $base adapterType 不是 lsilogic"; exit 1; }
             tar -C /build-output -czf "/build-output/${base}-esxi-vmdk.tar.gz" \
               "${base}-esxi.vmdk" "${base}-esxi-flat.vmdk"
+            tar -tzf "/build-output/${base}-esxi-vmdk.tar.gz"
             rm -f "/build-output/${base}-esxi.vmdk" "/build-output/${base}-esxi-flat.vmdk"
           done < /tmp/vmdk.list
           ls -la /build-output/
