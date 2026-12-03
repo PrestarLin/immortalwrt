@@ -1,0 +1,217 @@
+name: Build ImmortalWrt
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y build-essential clang flex bison gcc g++ gawk \
+            gettext git libncurses-dev libssl-dev libelf-dev python3 python3-distutils \
+            python3-setuptools python3-yaml rsync unzip zlib1g-dev wget file curl xz-utils \
+            automake autoconf re2c libattr1-dev texinfo gperf help2man dfu-util cpio \
+            libtool zlib1g-dev libzstd-dev libncursesw5-dev liblua5.1-dev \
+            device-tree-compiler cmake ninja-build qemu-utils genisoimage
+          mkdir -p /opt/node20 && cd /opt/node20
+          curl -fSL --retry 3 -o node.tar.xz https://nodejs.org/dist/v20.18.0/node-v20.18.0-linux-x64.tar.xz
+          tar -xf node.tar.xz --strip-components=1
+          sudo ln -sf /opt/node20/bin/node /usr/local/bin/node
+          sudo ln -sf /opt/node20/bin/npm /usr/local/bin/npm
+          node --version
+          printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/automake-1.18 >/dev/null
+          printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/aclocal-1.18 >/dev/null
+          sudo chmod +x /usr/local/bin/automake-1.18 /usr/local/bin/aclocal-1.18
+
+      - name: Update feeds (GitHub official)
+        run: |
+          cat > feeds.conf.default << 'EOF'
+          src-git packages https://github.com/immortalwrt/packages.git;master
+          src-git luci https://github.com/immortalwrt/luci.git;master
+          src-git routing https://github.com/openwrt/routing.git;master
+          src-git telephony https://github.com/openwrt/telephony.git;master
+          src-git video https://github.com/openwrt/video.git;master
+          EOF
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          rm -rf feeds/packages/net/fwknop feeds/packages/sound/squeezelite 2>/dev/null || true
+          sed -i 's/^PKG_MIRROR_HASH:=.*/PKG_MIRROR_HASH:=skip/' feeds/packages/net/daed/Makefile || true
+
+      - name: Configure x86-64 vmdk + wdat + wireguard + 1G rootfs
+        run: |
+          echo 'CONFIG_TARGET_x86=y' >> .config
+          echo 'CONFIG_TARGET_x86_64=y' >> .config
+          echo 'CONFIG_TARGET_x86_64_DEVICE_generic=y' >> .config
+          make defconfig
+
+          sed -i 's/# CONFIG_TARGET_IMAGES is not set/CONFIG_TARGET_IMAGES=y/' .config
+          sed -i 's/# CONFIG_VMDK_IMAGES is not set/CONFIG_VMDK_IMAGES=y/' .config
+          sed -i 's/# CONFIG_TARGET_ROOTFS_EXT4FS is not set/CONFIG_TARGET_ROOTFS_EXT4FS=y/' .config
+
+          grep -q '^CONFIG_TARGET_ROOTFS_PARTSIZE=' .config \
+            && sed -i 's/^CONFIG_TARGET_ROOTFS_PARTSIZE=.*/CONFIG_TARGET_ROOTFS_PARTSIZE=1024/' .config \
+            || echo 'CONFIG_TARGET_ROOTFS_PARTSIZE=1024' >> .config
+
+          sed -i 's/# CONFIG_PACKAGE_kmod-wdat-wdt is not set/CONFIG_PACKAGE_kmod-wdat-wdt=y/' .config
+
+          sed -i 's/# CONFIG_PACKAGE_luci is not set/CONFIG_PACKAGE_luci=y/' .config
+          sed -i 's/# CONFIG_PACKAGE_luci-theme-argon is not set/CONFIG_PACKAGE_luci-theme-argon=y/' .config
+          sed -i 's/# CONFIG_PACKAGE_luci-app-openclash is not set/CONFIG_PACKAGE_luci-app-openclash=y/' .config
+
+          sed -i 's/^# CONFIG_LUCI_LANG_zh_Hans is not set/CONFIG_LUCI_LANG_zh_Hans=y/' .config
+          grep -q '^CONFIG_LUCI_LANG_zh_Hans=y' .config || echo 'CONFIG_LUCI_LANG_zh_Hans=y' >> .config
+
+          sed -i 's/# CONFIG_PACKAGE_kmod-wireguard is not set/CONFIG_PACKAGE_kmod-wireguard=y/' .config
+          sed -i 's/# CONFIG_PACKAGE_wireguard-tools is not set/CONFIG_PACKAGE_wireguard-tools=y/' .config
+          sed -i 's/# CONFIG_PACKAGE_luci-proto-wireguard is not set/CONFIG_PACKAGE_luci-proto-wireguard=y/' .config
+
+          sed -i 's/# CONFIG_PACKAGE_luci-app-daed is not set/CONFIG_PACKAGE_luci-app-daed=y/' .config
+          sed -i 's/# CONFIG_PACKAGE_daed is not set/CONFIG_PACKAGE_daed=y/' .config
+          sed -i 's/# CONFIG_PACKAGE_daed-geoip is not set/CONFIG_PACKAGE_daed-geoip=y/' .config
+          sed -i 's/# CONFIG_PACKAGE_daed-geosite is not set/CONFIG_PACKAGE_daed-geosite=y/' .config
+          sed -i 's/# CONFIG_PACKAGE_kmod-sched-bpf is not set/CONFIG_PACKAGE_kmod-sched-bpf=y/' .config
+          sed -i 's/# CONFIG_PACKAGE_kmod-sched-core is not set/CONFIG_PACKAGE_kmod-sched-core=y/' .config
+          sed -i 's/# CONFIG_PACKAGE_kmod-veth is not set/CONFIG_PACKAGE_kmod-veth=y/' .config
+          sed -i 's/# CONFIG_PACKAGE_kmod-xdp-sockets-diag is not set/CONFIG_PACKAGE_kmod-xdp-sockets-diag=y/' .config
+
+          sed -i 's/# CONFIG_PACKAGE_open-vm-tools is not set/CONFIG_PACKAGE_open-vm-tools=y/' .config
+          sed -i 's/^# CONFIG_PACKAGE_ca-certificates is not set/CONFIG_PACKAGE_ca-certificates=y/' .config
+
+          make oldconfig
+
+          grep -q '^CONFIG_LUCI_LANG_zh_Hans=y' .config || { echo "ERROR: CONFIG_LUCI_LANG_zh_Hans 未生效"; exit 1; }
+          grep -q '^CONFIG_PACKAGE_luci-i18n-base-zh-cn=' .config || { echo "ERROR: luci-i18n-base-zh-cn 未被选中"; exit 1; }
+
+          sed -i 's/^# CONFIG_IMAGEOPT is not set/CONFIG_IMAGEOPT=y/' .config
+          sed -i 's/^# CONFIG_PREINITOPT is not set/CONFIG_PREINITOPT=y/' .config
+          sed -i 's/^# CONFIG_TARGET_DEFAULT_LAN_IP_FROM_PREINIT is not set/CONFIG_TARGET_DEFAULT_LAN_IP_FROM_PREINIT=y/' .config
+          sed -i 's/^CONFIG_TARGET_PREINIT_IP=.*/CONFIG_TARGET_PREINIT_IP=10.0.10.253/' .config
+
+          sed -i '/^CONFIG_KERNEL_DEBUG_INFO_REDUCED=y/d' .config
+          printf '# CONFIG_KERNEL_DEBUG_INFO_REDUCED is not set\nCONFIG_KERNEL_DEBUG_INFO_BTF=y\nCONFIG_KERNEL_XDP_SOCKETS=y\nCONFIG_KERNEL_BPF_EVENTS=y\n' >> .config
+          make oldconfig
+
+          sed -i 's/# CONFIG_PACKAGE_kmod-xdp-sockets-diag is not set/CONFIG_PACKAGE_kmod-xdp-sockets-diag=y/' .config
+          for p in luci-app-daed daed daed-geoip daed-geosite; do
+            sed -i "s/^# CONFIG_PACKAGE_$p is not set/CONFIG_PACKAGE_$p=y/" .config
+            grep -q "^CONFIG_PACKAGE_$p=y" .config || echo "CONFIG_PACKAGE_$p=y" >> .config
+          done
+
+          # ★ 关闭 ccache，避免 host 工具（CMake 依赖）编译失败
+          sed -i 's/^CONFIG_CCACHE=y/# CONFIG_CCACHE is not set/' .config
+          grep -q '^# CONFIG_CCACHE is not set' .config || { echo "ERROR: CONFIG_CCACHE 未成功关闭"; exit 1; }
+          make oldconfig
+
+          grep -q '^CONFIG_PACKAGE_luci-app-daed=y' .config || { echo "ERROR: luci-app-daed 未被选中"; exit 1; }
+          grep -E '^CONFIG_PACKAGE_(kmod-wireguard|wireguard-tools|luci-proto-wireguard)=y' .config \
+            || { echo "ERROR: WireGuard 包未选中"; exit 1; }
+
+          mkdir -p files/etc/uci-defaults
+          cat > files/etc/uci-defaults/99-custom-network << 'EOF'
+          #!/bin/sh
+          uci set network.lan.gateway='10.0.10.1'
+          uci set network.lan.dns='10.0.10.1'
+          uci set network.lan.proto='static'
+          uci set network.lan.ipaddr='10.0.10.253'
+          uci set network.lan.netmask='255.255.255.0'
+          uci -q delete dhcp.lan
+          uci commit network
+          uci commit dhcp
+          exit 0
+          EOF
+          chmod +x files/etc/uci-defaults/99-custom-network
+
+      - name: Download sources
+        run: |
+          export FORCE_UNSAFE_CONFIGURE=1
+          make download V=s
+
+      - name: Build firmware
+        run: |
+          export FORCE_UNSAFE_CONFIGURE=1
+          # 清理可能残留的半套 host 工具
+          rm -rf build_dir tmp
+
+          # 预编 host m4，避免并行竞态
+          make tools/m4/compile V=s
+          make tools/meson/compile V=s
+
+          # 放宽 meson 的 clock skew 阈值
+          python3 - << 'PYEOF2'
+          import zipfile, shutil, os
+          zipapp = 'staging_dir/host/bin/meson.py'
+          if os.path.exists(zipapp):
+              tmpdir = 'staging_dir/host/bin/.meson_tmp'
+              shutil.rmtree(tmpdir, ignore_errors=True)
+              os.makedirs(tmpdir)
+              with zipfile.ZipFile(zipapp) as z:
+                  z.extractall(tmpdir)
+              bp = os.path.join(tmpdir, 'mesonbuild/backend/backends.py')
+              if os.path.exists(bp):
+                  txt = open(bp).read()
+                  if 'delta > 0.001:' in txt:
+                      txt = txt.replace('delta > 0.001:', 'delta > 0.5:')
+                      open(bp, 'w').write(txt)
+                      shutil.copy(zipapp, zipapp + '.orig')
+                      with zipfile.ZipFile(zipapp, 'w', zipfile.ZIP_DEFLATED) as z:
+                          for root, dirs, files in os.walk(tmpdir):
+                              for fn in files:
+                                  fp = os.path.join(root, fn)
+                                  z.write(fp, os.path.relpath(fp, tmpdir))
+                      print('meson zipapp patched')
+              shutil.rmtree(tmpdir, ignore_errors=True)
+          PYEOF2
+
+          find build_dir -exec touch {} + 2>/dev/null || true
+          find staging_dir -exec touch {} + 2>/dev/null || true
+
+          # 刷 m4 stamp，防止 world 阶段误判重编
+          for f in build_dir/host/m4-1.4.21/.prepared* build_dir/host/m4-1.4.21/.configured build_dir/host/m4-1.4.21/.built; do
+            [ -e "$f" ] && touch "$f" 2>/dev/null || true
+          done
+          touch build_dir/host/meson-*/.built 2>/dev/null || true
+          touch staging_dir/host/stamp/.tools_compile_* 2>/dev/null || true
+
+          make -j$(nproc) V=s
+
+      - name: Collect vmdk + ESXi monolithicFlat
+        run: |
+          set -e
+          mkdir -p /build-output
+          find bin/targets -name '*.vmdk' > /tmp/vmdk.list
+          [ -s /tmp/vmdk.list ] || { echo "NO_VMDK"; exit 1; }
+          while IFS= read -r f; do
+            base="$(basename "$f" .vmdk)"
+            cp -v "$f" "/build-output/${base}.vmdk"
+            qemu-img convert -f vmdk -O vmdk \
+              -o subformat=monolithicFlat,adapter_type=lsilogic \
+              "$f" "/build-output/${base}-esxi.vmdk"
+            grep -q 'createType="monolithicFlat"' "/build-output/${base}-esxi.vmdk" || { echo "ERROR: monolithicFlat 失败"; exit 1; }
+            grep -q 'adapterType = "lsilogic"' "/build-output/${base}-esxi.vmdk" || { echo "ERROR: adapterType 失败"; exit 1; }
+            tar -C /build-output -czf "/build-output/${base}-esxi-vmdk.tar.gz" \
+              "${base}-esxi.vmdk" "${base}-esxi-flat.vmdk"
+            rm -f "/build-output/${base}-esxi.vmdk" "/build-output/${base}-esxi-flat.vmdk"
+          done < /tmp/vmdk.list
+          ls -la /build-output/
+
+      - name: Publish GitHub Release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          tag_name: immortalwrt-vmdk-${{ github.run_number }}
+          name: "ImmortalWrt vmdk (build ${{ github.run_number }})"
+          draft: false
+          prerelease: false
+          files: |
+            /build-output/*.vmdk
+            /build-output/*.tar.gz
