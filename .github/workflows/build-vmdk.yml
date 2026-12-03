@@ -3,13 +3,10 @@ name: Build ImmortalWrt vmdk
 on:
   workflow_dispatch:
 
-jobs:
- 
-
+jobs: 
   build:
     runs-on: ubuntu-22.04
     timeout-minutes: 180
-    needs: download
     permissions:
       contents: write
     steps:
