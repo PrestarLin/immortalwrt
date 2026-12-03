@@ -97,7 +97,7 @@ jobs:
           # ★ 关闭 ccache（避免 host 工具，尤其 CMake 依赖，编译失败）
          # sed -i 's/^CONFIG_CCACHE=y/# CONFIG_CCACHE is not set/' .config
 
-          make defconfig
+          
 
           # 校验关键符号已生效
           grep -q '^CONFIG_LUCI_LANG_zh_Hans=y' .config || { echo "ERROR: CONFIG_LUCI_LANG_zh_Hans 未生效"; exit 1; }
